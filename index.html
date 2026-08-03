@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>WebXR 2x2 Video Grid - Pro Controls</title>
+    <script src="https://aframe.io/releases/1.4.2/aframe.min.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    
+    <style>
+        /* Removes all scrollbars and margins so it fills the screen perfectly */
+        body, html {
+            margin: 0; padding: 0; width: 100%; height: 100%;
+            background: #000; overflow: hidden;
+            font-family: system-ui, sans-serif; overscroll-behavior: none;
+        }
+
+        #setup-ui { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 1000; display: flex; flex-direction: column; background: #000; }
+        
+        /* Fixed Grid: Uses fractional units to prevent pushing the bottom buttons off-screen */
+        #grid { 
+            display: grid; 
+            grid-template-columns: 1fr 1fr; 
+            grid-template-rows: 1fr 1fr; 
+            width: 100%; 
+            flex-grow: 1; 
+        }
+        
+        /* The empty slots waiting for a video */
+        .slot { position: relative; border: 1px solid #1a1a1a; display: flex; align-items: center; justify-content: center; background: #0a0a0a; }
+        
+        .add-text { color: #fff; font-size: 24px; font-weight: bold; background: rgba(255,255,255,0.1); padding: 20px 40px; border-radius: 10px; cursor: pointer; transition: 0.2s; z-index: 10; }
+        .slot:hover .add-text { background: rgba(255,255,255,0.2); } 
+        
+        .change-btn { position: absolute; top: 15px; right: 15px; background: rgba(0, 0, 0, 0.7); color: #fff; border: 1px solid #666; padding: 8px 12px; border-radius: 6px; cursor: pointer; font-size: 14px; z-index: 15; display: none; }
+        .change-btn:hover { background: rgba(255, 255, 255, 0.2); }
+        
+        /* The Video formatting */
+        video.preview { 
+            width: 100%; height: 100%; 
+            object-fit: contain; /* Keeps aspect ratio without cropping */
+            position: absolute; top: 0; left: 0; display: none; 
+            filter: saturate(100%); /* Default saturation */
+            background: #000; 
+        }
+        
+        /* Saturation Slider Controls */
+        #controls { position: absolute; bottom: 120px; left: 20px; z-index: 1001; background: rgba(0,0,0,0.7); padding: 15px; border-radius: 10px; border: 1px solid #444; color: white; text-align: left; }
+        
+        #bottom-bar { height: 100px; display: flex; align-items: center; justify-content: center; background: #111; border-top: 1px solid #333; gap: 20px; }
+        .enter-btn { padding: 15px 30px; font-size: 18px; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; color: white; }
+        .btn-fs { background: #9C27B0; } 
+        .btn-ar { background: #4CAF50; }
+        .btn-vr { background: #2196F3; }
+        .btn-fs:hover { background: #7B1FA2; }
+        .btn-ar:hover { background: #45a049; }
+        .btn-vr:hover { background: #1976D2; }
+
+        /* NEW: Small Exit Fullscreen Button */
+        #exit-fs-btn { 
+            position: absolute; bottom: 20px; right: 20px; 
+            background: rgba(0, 0, 0, 0.7); color: #fff; border: 1px solid #666; 
+            padding: 10px 15px; border-radius: 6px; cursor: pointer; font-size: 14px; 
+            z-index: 2001; display: none; 
+        }
+        #exit-fs-btn:hover { background: rgba(255, 255, 255, 0.2); }
+    </style>
+
+    <script>
+        // Automatically handles 16:9 / 4:3 dynamically for 3D screens at MASSIVE scale
+        AFRAME.registerComponent('auto-aspect-ratio', {
+            schema: { videoId: { type: 'string' } },
+            init: function() {
+                this.videoEl = document.getElementById(this.data.videoId);
+                this.videoEl.addEventListener('loadedmetadata', () => {
+                    const ratio = this.videoEl.videoWidth / this.videoEl.videoHeight;
+                    const baseHeight = 6.0; // 6.0 meters tall in 3D for maximum view size
+                    this.el.setAttribute('width', baseHeight * ratio);
+                    this.el.setAttribute('height', baseHeight);
+                });
+            }
+        });
+
+        // 3D Toolbar Interaction Component
+        AFRAME.registerComponent('per-video-controls', {
+            schema: { videoId: { type: 'string' } },
+            init: function () {
+                this.video = document.getElementById(this.data.videoId);
+                this.videoPlane = this.el.parentEl.querySelector('a-video');
+                
+                this.btnPlay = this.el.querySelector('.btn-play');
+                this.txtPlay = this.el.querySelector('.txt-play');
+                this.btnVolDown = this.el.querySelector('.btn-voldown');
+                this.btnVolUp = this.el.querySelector('.btn-volup');
+                this.txtVol = this.el.querySelector('.txt-vol');
+                this.seekBg = this.el.querySelector('.seek-bg');
+                this.seekProgress = this.el.querySelector('.seek-progress-wrapper');
+                this.txtTime = this.el.querySelector('.txt-time');
+                this.btnSkipBack = this.el.querySelector('.btn-skip-back');
+                this.btnSkipFwd = this.el.querySelector('.btn-skip-fwd');
+
+                this.hideTimer = null;
+                this.uiVisible = true;
+                
+                this.isDragging = false;
+                this.activeRaycaster = null;
+                this.wasPlaying = false; 
+                this.skipInterval = null;
+
+                // Auto-hide Logic
+                this.hideUI = () => { this.el.setAttribute('visible', 'false'); this.uiVisible = false; if (this.hideTimer) clearTimeout(this.hideTimer); };
+                this.showUI = () => { this.el.setAttribute('visible', 'true'); this.uiVisible = true; this.resetTimer(); };
+                this.resetTimer = () => { if (this.hideTimer) clearTimeout(this.hideTimer); this.hideTimer = setTimeout(() => { if (!this.isDragging && !this.skipInterval) this.hideUI(); }, 2000); };
+
+                this.videoPlane.addEventListener('click', () => { if (this.uiVisible) this.hideUI(); else this.showUI(); });
+                this.el.addEventListener('mouseenter', () => { if (this.hideTimer) clearTimeout(this.hideTimer); });
+                this.el.addEventListener('mouseleave', () => { if (this.uiVisible) this.resetTimer(); });
+
+                // Playback Logic
+                this.btnPlay.addEventListener('click', () => {
+                    if (this.video.paused) { this.video.play(); this.txtPlay.setAttribute('value', 'PAUSE'); this.btnPlay.setAttribute('color', '#4CAF50'); }
+                    else { this.video.pause(); this.txtPlay.setAttribute('value', 'PLAY'); this.btnPlay.setAttribute('color', '#f44336'); }
+                });
+
+                this.btnVolDown.addEventListener('click', () => { this.video.volume = Math.max(0, this.video.volume - 0.1); this.txtVol.setAttribute('value', Math.round(this.video.volume * 100) + '%'); });
+                this.btnVolUp.addEventListener('click', () => { this.video.volume = Math.min(1, this.video.volume + 0.1); this.txtVol.setAttribute('value', Math.round(this.video.volume * 100) + '%'); });
+
+                // Fast Forward / Reverse Logic
+                const startSkip = (seconds) => {
+                    if (!this.video.duration) return;
+                    this.video.currentTime = Math.max(0, Math.min(this.video.duration, this.video.currentTime + seconds));
+                    this.skipInterval = setInterval(() => { this.video.currentTime = Math.max(0, Math.min(this.video.duration, this.video.currentTime + (seconds / 2))); }, 100);
+                };
+                const stopSkip = () => { if (this.skipInterval) { clearInterval(this.skipInterval); this.skipInterval = null; } };
+
+                this.btnSkipBack.addEventListener('mousedown', () => startSkip(-5));
+                this.btnSkipBack.addEventListener('mouseup', stopSkip);
+                this.btnSkipBack.addEventListener('mouseleave', stopSkip);
+
+                this.btnSkipFwd.addEventListener('mousedown', () => startSkip(5));
+                this.btnSkipFwd.addEventListener('mouseup', stopSkip);
+                this.btnSkipFwd.addEventListener('mouseleave', stopSkip);
+
+                // Real-time Scrubbing Logic
+                this.seekBg.addEventListener('raycaster-intersected', (evt) => { this.activeRaycaster = evt.detail.el.components.raycaster; });
+                this.seekBg.addEventListener('raycaster-intersected-cleared', () => { this.activeRaycaster = null; });
+                this.seekBg.addEventListener('mousedown', () => { if (!this.video.duration) return; this.isDragging = true; this.wasPlaying = !this.video.paused; this.video.pause(); });
+                this.seekBg.addEventListener('mouseup', () => { if (this.isDragging) { this.isDragging = false; if (this.wasPlaying) this.video.play(); } });
+                this.seekBg.addEventListener('mouseleave', () => { if (this.isDragging) { this.isDragging = false; if (this.wasPlaying) this.video.play(); } });
+
+                this.resetTimer();
+            },
+            
+            tick: function () {
+                if (!this.video || !this.video.duration) return;
+
+                if (this.isDragging && this.activeRaycaster) {
+                    const intersection = this.activeRaycaster.getIntersection(this.seekBg);
+                    if (intersection) {
+                        const localPoint = this.seekBg.object3D.worldToLocal(intersection.point.clone());
+                        let clickPercentage = (localPoint.x + 1.9) / 3.8; 
+                        this.video.currentTime = Math.max(0, Math.min(1, clickPercentage)) * this.video.duration;
+                    }
+                }
+
+                let pct = Math.max(0.001, Math.min(1, this.video.currentTime / this.video.duration));
+                this.seekProgress.setAttribute('scale', `${pct} 1 1`);
+                this.txtTime.setAttribute('value', this.formatTime(this.video.currentTime) + ' / ' + this.formatTime(this.video.duration));
+            },
+            
+            formatTime: function (seconds) {
+                if (isNaN(seconds)) return "0:00";
+                const m = Math.floor(seconds / 60); const s = Math.floor(seconds % 60);
+                return m + ':' + (s < 10 ? '0' : '') + s;
+            }
+        });
+    </script>
+</head>
+<body>
+
+    <!-- 2D SETUP INTERFACE -->
+    <div id="setup-ui">
+        
+        <!-- Saturation Slider from Old Config -->
+        <div id="controls">
+            <label style="display:block; margin-bottom:5px; font-size:14px;">Color Saturation</label>
+            <input type="range" id="satSlider" min="0" max="300" value="100" style="width:200px;">
+            <span id="satVal">100%</span>
+        </div>
+
+        <!-- 2x2 Grid -->
+        <div id="grid">
+            <div class="slot">
+                <div class="add-text" onclick="loadVideo(1, this.parentElement)">+<br>Slot 1</div>
+                <button class="change-btn" onclick="loadVideo(1, this.parentElement)">Change</button>
+                <video class="preview" loop playsinline controls></video>
+            </div>
+            <div class="slot">
+                <div class="add-text" onclick="loadVideo(2, this.parentElement)">+<br>Slot 2</div>
+                <button class="change-btn" onclick="loadVideo(2, this.parentElement)">Change</button>
+                <video class="preview" loop playsinline controls></video>
+            </div>
+            <div class="slot">
+                <div class="add-text" onclick="loadVideo(3, this.parentElement)">+<br>Slot 3</div>
+                <button class="change-btn" onclick="loadVideo(3, this.parentElement)">Change</button>
+                <video class="preview" loop playsinline controls></video>
+            </div>
+            <div class="slot">
+                <div class="add-text" onclick="loadVideo(4, this.parentElement)">+<br>Slot 4</div>
+                <button class="change-btn" onclick="loadVideo(4, this.parentElement)">Change</button>
+                <video class="preview" loop playsinline controls></video>
+            </div>
+        </div>
+        <div id="bottom-bar">
+            <!-- Standard 2D Fullscreen Button -->
+            <button class="enter-btn btn-fs" onclick="toggleFullScreen()">[ ] 2D FULLSCREEN</button>
+            <button class="enter-btn btn-ar" onclick="enterImmersive('ar')">[ ] PASSTHROUGH MODE</button>
+            <button class="enter-btn btn-vr" onclick="enterImmersive('vr')">[ ] BLACK VOID MODE</button>
+        </div>
+        
+        <!-- NEW: Exit Fullscreen Button (Hidden by default) -->
+        <button id="exit-fs-btn" onclick="toggleFullScreen()">Exit 2D Full Screen</button>
+    </div>
+
+    <!-- 3D WEBXR ENVIRONMENT -->
+    <!-- Added webxr optionalFeatures to strictly request Passthrough support from the Quest OS -->
+    <a-scene background="transparent: true" webxr="optionalFeatures: hit-test, local-floor;" xr-mode-ui="enabled: false">
+        
+        <a-assets>
+            <video id="xr-vid-1" loop crossorigin="anonymous" playsinline webkit-playsinline></video>
+            <video id="xr-vid-2" loop crossorigin="anonymous" playsinline webkit-playsinline></video>
+            <video id="xr-vid-3" loop crossorigin="anonymous" playsinline webkit-playsinline></video>
+            <video id="xr-vid-4" loop crossorigin="anonymous" playsinline webkit-playsinline></video>
+        </a-assets>
+
+        <!-- 2x2 SPATIAL GRID: Expanded scale and pushed back to Z = -12 -->
+        
+        <!-- VIDEO 1 (Top Left) -->
+        <a-entity position="-5.5 6.5 -12">
+            <!-- 'auto-aspect-ratio' handles 16:9/4:3 resizing automatically based on 6-meter height -->
+            <a-video class="clickable" src="#xr-vid-1" auto-aspect-ratio="videoId: xr-vid-1" position="0 0 0"></a-video>
+            <a-entity position="0 -3.4 0.1" per-video-controls="videoId: xr-vid-1">
+                <a-box class="clickable btn-skip-back" position="-1.5 0.4 0" width="0.6" height="0.3" depth="0.05" color="#FF9800"><a-text value="<< 5s" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-play" position="-0.7 0.4 0" width="0.8" height="0.3" depth="0.05" color="#4CAF50"><a-text class="txt-play" value="PAUSE" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-skip-fwd" position="0.1 0.4 0" width="0.6" height="0.3" depth="0.05" color="#FF9800"><a-text value="5s >>" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-voldown" position="0.9 0.4 0" width="0.5" height="0.3" depth="0.05" color="#333"><a-text value="VOL -" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-volup" position="1.5 0.4 0" width="0.5" height="0.3" depth="0.05" color="#333"><a-text value="VOL +" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-text class="txt-vol" value="100%" position="1.9 0.4 0" align="left" scale="0.8 0.8 0.8"></a-text>
+                <a-plane class="clickable seek-bg" position="0 0 0" width="3.8" height="0.5" color="#333"></a-plane>
+                <a-entity class="seek-progress-wrapper" position="-1.9 0 0.01" scale="0.001 1 1"><a-plane width="3.8" height="0.3" position="1.9 0 0" color="#F44336"></a-plane></a-entity>
+                <a-text class="txt-time" value="0:00 / 0:00" position="0 -0.45 0" align="center" scale="0.8 0.8 0.8"></a-text>
+            </a-entity>
+        </a-entity>
+
+        <!-- VIDEO 2 (Top Right) -->
+        <a-entity position="5.5 6.5 -12">
+            <a-video class="clickable" src="#xr-vid-2" auto-aspect-ratio="videoId: xr-vid-2" position="0 0 0"></a-video>
+            <a-entity position="0 -3.4 0.1" per-video-controls="videoId: xr-vid-2">
+                <a-box class="clickable btn-skip-back" position="-1.5 0.4 0" width="0.6" height="0.3" depth="0.05" color="#FF9800"><a-text value="<< 5s" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-play" position="-0.7 0.4 0" width="0.8" height="0.3" depth="0.05" color="#4CAF50"><a-text class="txt-play" value="PAUSE" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-skip-fwd" position="0.1 0.4 0" width="0.6" height="0.3" depth="0.05" color="#FF9800"><a-text value="5s >>" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-voldown" position="0.9 0.4 0" width="0.5" height="0.3" depth="0.05" color="#333"><a-text value="VOL -" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-volup" position="1.5 0.4 0" width="0.5" height="0.3" depth="0.05" color="#333"><a-text value="VOL +" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-text class="txt-vol" value="100%" position="1.9 0.4 0" align="left" scale="0.8 0.8 0.8"></a-text>
+                <a-plane class="clickable seek-bg" position="0 0 0" width="3.8" height="0.5" color="#333"></a-plane>
+                <a-entity class="seek-progress-wrapper" position="-1.9 0 0.01" scale="0.001 1 1"><a-plane width="3.8" height="0.3" position="1.9 0 0" color="#F44336"></a-plane></a-entity>
+                <a-text class="txt-time" value="0:00 / 0:00" position="0 -0.45 0" align="center" scale="0.8 0.8 0.8"></a-text>
+            </a-entity>
+        </a-entity>
+
+        <!-- VIDEO 3 (Bottom Left) -->
+        <a-entity position="-5.5 0 -12">
+            <a-video class="clickable" src="#xr-vid-3" auto-aspect-ratio="videoId: xr-vid-3" position="0 0 0"></a-video>
+            <a-entity position="0 -3.4 0.1" per-video-controls="videoId: xr-vid-3">
+                <a-box class="clickable btn-skip-back" position="-1.5 0.4 0" width="0.6" height="0.3" depth="0.05" color="#FF9800"><a-text value="<< 5s" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-play" position="-0.7 0.4 0" width="0.8" height="0.3" depth="0.05" color="#4CAF50"><a-text class="txt-play" value="PAUSE" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-skip-fwd" position="0.1 0.4 0" width="0.6" height="0.3" depth="0.05" color="#FF9800"><a-text value="5s >>" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-voldown" position="0.9 0.4 0" width="0.5" height="0.3" depth="0.05" color="#333"><a-text value="VOL -" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-volup" position="1.5 0.4 0" width="0.5" height="0.3" depth="0.05" color="#333"><a-text value="VOL +" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-text class="txt-vol" value="100%" position="1.9 0.4 0" align="left" scale="0.8 0.8 0.8"></a-text>
+                <a-plane class="clickable seek-bg" position="0 0 0" width="3.8" height="0.5" color="#333"></a-plane>
+                <a-entity class="seek-progress-wrapper" position="-1.9 0 0.01" scale="0.001 1 1"><a-plane width="3.8" height="0.3" position="1.9 0 0" color="#F44336"></a-plane></a-entity>
+                <a-text class="txt-time" value="0:00 / 0:00" position="0 -0.45 0" align="center" scale="0.8 0.8 0.8"></a-text>
+            </a-entity>
+        </a-entity>
+
+        <!-- VIDEO 4 (Bottom Right) -->
+        <a-entity position="5.5 0 -12">
+            <a-video class="clickable" src="#xr-vid-4" auto-aspect-ratio="videoId: xr-vid-4" position="0 0 0"></a-video>
+            <a-entity position="0 -3.4 0.1" per-video-controls="videoId: xr-vid-4">
+                <a-box class="clickable btn-skip-back" position="-1.5 0.4 0" width="0.6" height="0.3" depth="0.05" color="#FF9800"><a-text value="<< 5s" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-play" position="-0.7 0.4 0" width="0.8" height="0.3" depth="0.05" color="#4CAF50"><a-text class="txt-play" value="PAUSE" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-skip-fwd" position="0.1 0.4 0" width="0.6" height="0.3" depth="0.05" color="#FF9800"><a-text value="5s >>" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-voldown" position="0.9 0.4 0" width="0.5" height="0.3" depth="0.05" color="#333"><a-text value="VOL -" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-box class="clickable btn-volup" position="1.5 0.4 0" width="0.5" height="0.3" depth="0.05" color="#333"><a-text value="VOL +" align="center" position="0 0 0.03" scale="0.7 0.7 0.7"></a-text></a-box>
+                <a-text class="txt-vol" value="100%" position="1.9 0.4 0" align="left" scale="0.8 0.8 0.8"></a-text>
+                <a-plane class="clickable seek-bg" position="0 0 0" width="3.8" height="0.5" color="#333"></a-plane>
+                <a-entity class="seek-progress-wrapper" position="-1.9 0 0.01" scale="0.001 1 1"><a-plane width="3.8" height="0.3" position="1.9 0 0" color="#F44336"></a-plane></a-entity>
+                <a-text class="txt-time" value="0:00 / 0:00" position="0 -0.45 0" align="center" scale="0.8 0.8 0.8"></a-text>
+            </a-entity>
+        </a-entity>
+
+        <!-- THE USER RIG -->
+        <a-entity position="0 1.6 4">
+            <a-camera>
+                <a-entity cursor="rayOrigin: mouse" raycaster="objects: .clickable"></a-entity>
+            </a-camera>
+        </a-entity>
+        
+        <a-entity laser-controls="hand: left" raycaster="objects: .clickable; far: 20"></a-entity>
+        <a-entity laser-controls="hand: right" raycaster="objects: .clickable; far: 20"></a-entity>
+
+    </a-scene>
+
+    <script>
+        // Saturation Logic
+        const satSlider = document.getElementById('satSlider');
+        const satValText = document.getElementById('satVal');
+
+        satSlider.addEventListener('input', (e) => {
+            const val = e.target.value;
+            satValText.innerText = val + '%';
+            document.querySelectorAll('video.preview').forEach(vid => {
+                vid.style.filter = `saturate(${val}%)`;
+            });
+        });
+
+        // Load Videos
+        function loadVideo(slotIndex, slotElement) {
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = 'video/*';
+
+            input.onchange = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                const url = URL.createObjectURL(file);
+
+                const xrVideo = document.getElementById('xr-vid-' + slotIndex);
+                if (xrVideo.src) URL.revokeObjectURL(xrVideo.src);
+                xrVideo.src = url;
+
+                const previewVideo = slotElement.querySelector('.preview');
+                previewVideo.src = url;
+                previewVideo.style.display = 'block';
+                
+                previewVideo.style.filter = `saturate(${satSlider.value}%)`; 
+                previewVideo.play();
+                
+                slotElement.querySelector('.add-text').style.display = 'none';
+                slotElement.querySelector('.change-btn').style.display = 'block';
+            };
+            input.click();
+        }
+
+        // Standard 2D Fullscreen Logic
+        function toggleFullScreen() {
+            if (!document.fullscreenElement) {
+                document.documentElement.requestFullscreen().catch((err) => {
+                    console.log(`Error attempting to enable fullscreen: ${err.message}`);
+                });
+            } else {
+                if (document.exitFullscreen) {
+                    document.exitFullscreen();
+                }
+            }
+        }
+
+        // NEW: Event listener to auto-hide UI when fullscreen state changes
+        document.addEventListener('fullscreenchange', () => {
+            const bottomBar = document.getElementById('bottom-bar');
+            const exitFsBtn = document.getElementById('exit-fs-btn');
+            const controls = document.getElementById('controls'); // Also hiding the saturation slider for an unobstructed view
+
+            if (document.fullscreenElement) {
+                // Entered Fullscreen
+                bottomBar.style.display = 'none';
+                controls.style.display = 'none';
+                exitFsBtn.style.display = 'block';
+            } else {
+                // Exited Fullscreen
+                bottomBar.style.display = 'flex';
+                controls.style.display = 'block';
+                exitFsBtn.style.display = 'none';
+            }
+        });
+
+        // WebXR Entry / Exit sync logic
+        function enterImmersive(mode) {
+            const scene = document.querySelector('a-scene');
+            
+            if (!navigator.xr) {
+                alert("WebXR is blocked! Ensure you are using HTTPS or have whitelisted the server.");
+                return;
+            }
+
+            if (mode === 'ar') scene.enterAR(); 
+            else scene.enterVR(); 
+        }
+
+        const scene = document.querySelector('a-scene');
+        const setupUI = document.getElementById('setup-ui');
+
+        scene.addEventListener('enter-vr', function () {
+            setupUI.style.display = 'none';
+            const previews = document.querySelectorAll('.preview');
+
+            for(let i = 1; i <= 4; i++) {
+                const vid = document.getElementById('xr-vid-' + i);
+                const previewVid = previews[i-1];
+                
+                if (vid.src) {
+                    vid.currentTime = previewVid.currentTime; 
+                    previewVid.pause(); 
+                    vid.play(); 
+                }
+            }
+        });
+
+        scene.addEventListener('exit-vr', function () {
+            setupUI.style.display = 'flex';
+            const previews = document.querySelectorAll('.preview');
+
+            for(let i = 1; i <= 4; i++) {
+                const vid = document.getElementById('xr-vid-' + i);
+                const previewVid = previews[i-1];
+                
+                if (vid.src) {
+                    previewVid.currentTime = vid.currentTime; 
+                    vid.pause();
+                    previewVid.play();
+                }
+            }
+        });
+    </script>
+</body>
+</html>
